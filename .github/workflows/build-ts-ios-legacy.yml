@@ -1,0 +1,887 @@
+name: Build Tiberian Sun (iOS 7+ armv7)
+# Command & Conquer: Tiberian Sun + Firestorm -> iOS 7+, 32-bit (armv7).
+#
+# Drop this single file into .github/workflows/ of sp00nznet/tiberiansun-recomp (or a fork) and run it
+# (Actions -> Run workflow). It is self-contained: it writes everything under ios-legacy/ itself, as the
+# C&C 1 iOS-legacy workflow does, and reuses that port's toolchain recipe (Theos LLVM + iPhoneOS 9.3 SDK,
+# SDL2 2.32.10 with the iOS 7 patch, ldid fake signing, IPA + jailbreak .deb).
+#
+# What is different from C&C 1: Tiberian Sun is not open source. The repository holds only the host; the game's
+# C is *lifted from your Game.exe* by pcrecomp (run_lift.py). So the build needs your own Game.exe, the Steam
+# release (PE timestamp 0x393C1B12), and nothing of it ends up in the artifacts - the IPA is the host only.
+#   * either commit it as game/Game.exe in a PRIVATE repo,
+#   * or give a direct download link (zip with Game.exe inside, or the exe itself) in the `game_exe_url` input
+#     or in the repository secret GAME_EXE_URL (a secret keeps the link out of the logs).
+#
+# The game data (.mix, Language.dll, Game.exe...) is copied by you to Documents/TiberianSun in the app
+# (iTunes file sharing or SSH). Log: Documents/ts_ios.log. Settings: Documents/ts.ini.
+on:
+  workflow_dispatch:
+    inputs:
+      game_exe_url:
+        description: "Direct link to the Steam Game.exe (or a zip containing it). Empty: game/Game.exe in the repo, or the GAME_EXE_URL secret"
+        required: false
+        default: ""
+      pcrecomp_ref:
+        description: "pcrecomp branch / tag / commit"
+        required: false
+        default: "main"
+      gen_opt:
+        description: "Optimisation of the lifted C (-Os: smallest armv7 binary; -O1/-O2: faster, bigger, slower to build)"
+        required: false
+        default: "-Os"
+        type: choice
+        options: ["-Os", "-O1", "-O2"]
+permissions: { contents: read }
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GEN_OPT: ${{ inputs.gen_opt || '-Os' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h /
+      - name: Host tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake ninja-build curl zip unzip xz-utils bzip2 git patch file python3-venv fonts-liberation
+      - name: Generate ios-legacy files
+        run: |
+          set -euo pipefail
+          mkdir -p ios-legacy/cmake ios-legacy/patches ios-legacy/host ios-legacy/resources ios-legacy/scripts
+          cat > ios-legacy/CMakeLists.txt <<'EOF_FILE_0'
+          # Command & Conquer: Tiberian Sun (+ Firestorm) static recompilation - iOS 7+ / armv7 (32-bit) build.
+          # The lifted C (src/recomp/gen) on pcrecomp's win32hle with SDL2 (UIKit + OpenGL ES 2), the same host as the native
+          # Linux build (src/linux), cross-compiled from Linux with the Theos LLVM toolchain + iPhoneOS 9.3 SDK, no Xcode.
+          #   cmake -S ios-legacy -B build-ios -G Ninja -DCMAKE_TOOLCHAIN_FILE=ios-legacy/cmake/ios-armv7-toolchain.cmake \
+          #         -DPCRECOMP=/path/to/pcrecomp
+          # Needs: ios-legacy/scripts/fetch_deps.sh, run_lift.py (src/recomp/gen), patch_sources.py applied.
+          cmake_minimum_required(VERSION 3.20)
+          project(ts_ios_legacy C OBJC)
+
+          foreach(L C OBJC)
+            set(CMAKE_${L}_CREATE_STATIC_LIBRARY "<CMAKE_AR> qc <TARGET> <LINK_FLAGS> <OBJECTS>" "<CMAKE_RANLIB> <TARGET>")
+          endforeach()
+          set(CMAKE_C_STANDARD 11)
+          set(CMAKE_C_EXTENSIONS ON)
+          set(CMAKE_POSITION_INDEPENDENT_CODE OFF)
+          set(CMAKE_BUILD_TYPE Release CACHE STRING "")
+
+          set(TS_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
+          set(PCRECOMP "" CACHE PATH "pcrecomp checkout (already patched by patch_sources.py)")
+          if(NOT EXISTS "${PCRECOMP}/runtime/win32hle")
+            message(FATAL_ERROR "-DPCRECOMP=<pcrecomp checkout> is required")
+          endif()
+          set(HLE "${PCRECOMP}/runtime/win32hle")
+          set(SDL_DIR "${CMAKE_CURRENT_LIST_DIR}/third_party/SDL")
+          set(TTF_DIR "${CMAKE_CURRENT_LIST_DIR}/third_party/SDL_ttf")
+          file(GLOB GEN_SOURCES CONFIGURE_DEPENDS "${TS_ROOT}/src/recomp/gen/*.c")
+          if(NOT GEN_SOURCES)
+            message(FATAL_ERROR "src/recomp/gen is empty: run run_lift.py --all first")
+          endif()
+          set(TS_GEN_OPT "-Os" CACHE STRING "optimisation flag for the generated C (-Os keeps the armv7 binary small; -O1/-O2 are faster)")
+
+          # ---- SDL2: UIKit + OpenGL ES 2 + CoreAudio, static. No Metal (A5/A6 and iOS 7 have none).
+          foreach(o SDL_SHARED SDL_TEST SDL_TESTS SDL_INSTALL SDL_METAL SDL_RENDER_METAL SDL_VULKAN SDL_HAPTIC SDL_HIDAPI SDL_SENSOR)
+            set(${o} OFF CACHE BOOL "" FORCE)
+          endforeach()
+          set(SDL_STATIC ON CACHE BOOL "" FORCE)
+          set(SDL2_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
+          set(SDL_AUDIO ON CACHE BOOL "" FORCE)
+          set(SDL_OPENGLES ON CACHE BOOL "" FORCE)
+          add_subdirectory("${SDL_DIR}" "${CMAKE_BINARY_DIR}/SDL2" EXCLUDE_FROM_ALL)
+          # SDL_ttf.h next to SDL's own copied headers, so that <SDL2/SDL_ttf.h> resolves like <SDL2/SDL.h>
+          file(COPY "${TTF_DIR}/SDL_ttf.h" DESTINATION "${CMAKE_BINARY_DIR}/SDL2/include/SDL2")
+
+          # ---- FreeType (vendored in SDL_ttf) + SDL_ttf.c, built by hand: SDL_ttf's own CMake wants find_package(SDL2).
+          set(FT_DISABLE_ZLIB ON CACHE BOOL "" FORCE)
+          set(FT_DISABLE_BZIP2 ON CACHE BOOL "" FORCE)
+          set(FT_DISABLE_PNG ON CACHE BOOL "" FORCE)
+          set(FT_DISABLE_HARFBUZZ ON CACHE BOOL "" FORCE)
+          set(FT_DISABLE_BROTLI ON CACHE BOOL "" FORCE)
+          set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+          add_subdirectory("${TTF_DIR}/external/freetype" "${CMAKE_BINARY_DIR}/freetype" EXCLUDE_FROM_ALL)
+          add_library(sdl2_ttf STATIC "${TTF_DIR}/SDL_ttf.c")
+          target_compile_definitions(sdl2_ttf PRIVATE BUILD_SDL TTF_USE_HARFBUZZ=0)
+          target_include_directories(sdl2_ttf PRIVATE "${TTF_DIR}")
+          target_link_libraries(sdl2_ttf PRIVATE freetype SDL2-static)
+          target_compile_options(sdl2_ttf PRIVATE -w)
+
+          # ---- the host: src/linux + win32hle (the Linux build's file list), main() renamed ts_main, SDL_main in ios_entry.m
+          file(GLOB HLE_SOURCES CONFIGURE_DEPENDS "${HLE}/*.c")
+          list(FILTER HLE_SOURCES EXCLUDE REGEX "_selftest\\.c$")
+          set(HOST_SOURCES
+            ${TS_ROOT}/src/linux/main.c ${TS_ROOT}/src/linux/blowfish.c ${TS_ROOT}/src/linux/script.c
+            ${TS_ROOT}/src/linux/mods.c ${TS_ROOT}/src/linux/menu.c
+            ${TS_ROOT}/src/runtime/hdvox.c ${TS_ROOT}/src/runtime/bsurface.c)
+          add_executable(TiberianSun
+            "${CMAKE_CURRENT_LIST_DIR}/host/ios_entry.m"
+            "${CMAKE_CURRENT_LIST_DIR}/host/ios_availability_stub.m"
+            ${HOST_SOURCES} ${HLE_SOURCES} ${GEN_SOURCES})
+          set(COMPAT "${CMAKE_CURRENT_LIST_DIR}/host/ios_compat.h")
+          target_include_directories(TiberianSun PRIVATE
+            ${TS_ROOT}/src/linux ${TS_ROOT}/src/runtime ${TS_ROOT}/src/recomp/gen ${HLE} ${PCRECOMP}/runtime/recomp32
+            "${CMAKE_BINARY_DIR}/SDL2/include" "${CMAKE_BINARY_DIR}/SDL2/include/SDL2"
+            "${CMAKE_BINARY_DIR}/SDL2/include-config-release" "${CMAKE_BINARY_DIR}/SDL2/include-config-release/SDL2")
+          # RECOMP_*: as CMakeLists.txt's native Linux target (TS_FAST_ICALLS on)
+          target_compile_definitions(TiberianSun PRIVATE RECOMP_RETADDR=0u RECOMP_FLAT_MEMORY RECOMP_LOCAL_REGS
+            RECOMP_RESOLVE_CACHE=16384 RECOMP_ICALL_SITE_CACHE RECOMP_NO_ICALL_TRACE RECOMP_X87_RING RECOMP_X87_LOCAL)
+          target_compile_options(TiberianSun PRIVATE "SHELL:$<$<COMPILE_LANGUAGE:C>:-include ${COMPAT}>"
+            -fno-strict-aliasing -fwrapv -ffp-contract=off)
+          set_source_files_properties(${GEN_SOURCES} PROPERTIES COMPILE_OPTIONS "-w;${TS_GEN_OPT}")
+          set_source_files_properties(${HLE_SOURCES} ${HOST_SOURCES} PROPERTIES COMPILE_OPTIONS "-Wno-everything")
+          set_source_files_properties(${TS_ROOT}/src/linux/main.c PROPERTIES COMPILE_DEFINITIONS "main=ts_main;SDL_MAIN_HANDLED")
+          set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/host/ios_entry.m" PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+
+          # The guest image wants 0x00400000..0x00B7A000 (the Windows exe's base): the host binary is linked far above it and
+          # not relocatable (a slid, PIE image could land on the guest's range).
+          target_link_options(TiberianSun PRIVATE -Wl,-no_pie -Wl,-image_base,0x10000000 -Wl,-dead_strip
+            -Wl,-map,${CMAKE_BINARY_DIR}/TiberianSun.map)
+          target_link_libraries(TiberianSun PRIVATE SDL2main SDL2-static sdl2_ttf freetype
+            "-framework UIKit" "-framework Foundation" "-framework OpenGLES" "-framework QuartzCore"
+            "-framework CoreGraphics" "-framework AudioToolbox" "-framework CoreAudio" "-framework CoreMotion"
+            "-framework CoreFoundation" "-framework AVFoundation" "-framework CoreVideo" "-framework CoreMedia"
+            "-weak_framework GameController" m)
+          EOF_FILE_0
+          cat > ios-legacy/cmake/ios-armv7-toolchain.cmake <<'EOF_FILE_1'
+          # Toolchain: iOS armv7 (min iOS 7.0) cross-compiled from Linux.
+          # Needs: L1ghtmann LLVM iOS toolchain (Theos) + iPhoneOS 9.3 SDK.
+          #   IOS_TOOLCHAIN_BIN  = <theos>/toolchain/linux/iphone/bin   (or set THEOS)
+          #   IOS_SDK            = <theos>/sdks/iPhoneOS9.3.sdk          (or set THEOS)
+          # CMake's own iOS platform module needs an Apple SDK name (fails on Linux): use Darwin and flag IOS ourselves.
+          set(CMAKE_SYSTEM_NAME Darwin)
+          set(IOS TRUE)
+          set(CMAKE_SYSTEM_PROCESSOR armv7)
+          set(CMAKE_OSX_ARCHITECTURES armv7 CACHE STRING "" FORCE)
+
+          if(NOT IOS_TOOLCHAIN_BIN)
+            if(DEFINED ENV{IOS_TOOLCHAIN_BIN})
+              set(IOS_TOOLCHAIN_BIN $ENV{IOS_TOOLCHAIN_BIN})
+            elseif(DEFINED ENV{THEOS})
+              set(IOS_TOOLCHAIN_BIN $ENV{THEOS}/toolchain/linux/iphone/bin)
+            endif()
+          endif()
+          if(NOT IOS_SDK)
+            if(DEFINED ENV{IOS_SDK})
+              set(IOS_SDK $ENV{IOS_SDK})
+            elseif(DEFINED ENV{THEOS})
+              set(IOS_SDK $ENV{THEOS}/sdks/iPhoneOS9.3.sdk)
+            endif()
+          endif()
+          if(NOT IOS_TOOLCHAIN_BIN OR NOT IOS_SDK)
+            message(FATAL_ERROR "Set THEOS, or IOS_TOOLCHAIN_BIN and IOS_SDK")
+          endif()
+
+          set(CMAKE_SYSROOT ${IOS_SDK})
+          set(CMAKE_OSX_SYSROOT ${IOS_SDK} CACHE PATH "" FORCE)
+          set(CMAKE_C_COMPILER   ${IOS_TOOLCHAIN_BIN}/clang)
+          set(CMAKE_CXX_COMPILER ${IOS_TOOLCHAIN_BIN}/clang++)
+          set(CMAKE_OBJC_COMPILER   ${IOS_TOOLCHAIN_BIN}/clang)
+          set(CMAKE_OBJCXX_COMPILER ${IOS_TOOLCHAIN_BIN}/clang++)
+          foreach(L C CXX OBJC OBJCXX)
+            set(CMAKE_${L}_COMPILER_WORKS TRUE)
+            set(CMAKE_${L}_COMPILER_TARGET armv7-apple-ios7.0)
+          endforeach()
+          find_program(IOS_AR     NAMES llvm-ar ar         HINTS ${IOS_TOOLCHAIN_BIN} NO_DEFAULT_PATH)
+          find_program(IOS_RANLIB NAMES llvm-ranlib ranlib HINTS ${IOS_TOOLCHAIN_BIN} NO_DEFAULT_PATH)
+          find_program(IOS_AR     NAMES llvm-ar ar)
+          find_program(IOS_RANLIB NAMES llvm-ranlib ranlib)
+          set(CMAKE_AR ${IOS_AR} CACHE FILEPATH "" FORCE)
+          set(CMAKE_RANLIB ${IOS_RANLIB} CACHE FILEPATH "" FORCE)
+
+          # Optional: ld64 (cctools-port / ld64.lld) if clang can't find the linker itself.
+          if(DEFINED ENV{IOS_LD})
+            set(_ld "-fuse-ld=$ENV{IOS_LD}")
+          endif()
+
+          # 9.3 SDK module maps confuse modern clang.
+          set(_common "-arch armv7 -miphoneos-version-min=7.0 -isysroot ${IOS_SDK} -fno-modules -fno-implicit-modules -fno-implicit-module-maps -Wno-deprecated-declarations -Wno-error")
+          set(CMAKE_C_FLAGS_INIT   "${_common}")
+          # Toolchain's libc++ 19 headers lack __config_site; use the SDK's own libc++ headers (match the SDK's libc++.dylib).
+          set(_cxxinc "")
+          if(EXISTS ${IOS_SDK}/usr/include/c++/v1)
+            set(_cxxinc "-nostdinc++ -isystem ${IOS_SDK}/usr/include/c++/v1")
+          endif()
+          set(CMAKE_CXX_FLAGS_INIT "${_common} -stdlib=libc++ ${_cxxinc}")
+          set(CMAKE_OBJC_FLAGS_INIT   "${_common}")
+          set(CMAKE_OBJCXX_FLAGS_INIT "${_common} -stdlib=libc++ ${_cxxinc}")
+          set(CMAKE_EXE_LINKER_FLAGS_INIT "-arch armv7 -miphoneos-version-min=7.0 -isysroot ${IOS_SDK} ${_ld}")
+          # Platform/Darwin.cmake forces libtool for static libs (absent on Linux) and overwrites anything set here,
+          # which made EVERY try_compile (check_function_exists, pthreads, ...) fail. A rules override is loaded after
+          # the platform module and is propagated into try_compile projects, so use plain ar+ranlib there.
+          set(CMAKE_USER_MAKE_RULES_OVERRIDE ${CMAKE_CURRENT_LIST_DIR}/ios-rules-override.cmake)
+          set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+          set(CMAKE_FIND_ROOT_PATH ${IOS_SDK})
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          EOF_FILE_1
+          cat > ios-legacy/cmake/ios-rules-override.cmake <<'EOF_FILE_2'
+          foreach(L C CXX OBJC OBJCXX)
+            set(CMAKE_${L}_CREATE_STATIC_LIBRARY "<CMAKE_AR> qc <TARGET> <LINK_FLAGS> <OBJECTS>" "<CMAKE_RANLIB> <TARGET>")
+          endforeach()
+          EOF_FILE_2
+          cat > ios-legacy/patches/sdl2-ios7.patch <<'EOF_FILE_3'
+          diff -ruN a/CMakeLists.txt b/CMakeLists.txt
+          --- a/CMakeLists.txt	2026-11-10 05:41:22.490892773 +0000
+          +++ b/CMakeLists.txt	2026-11-10 05:41:22.495429990 +0000
+          @@ -2095,7 +2095,7 @@
+             # !!! FIXME: we need Carbon for some very old API calls in
+             # !!! FIXME:  src/video/cocoa/SDL_cocoakeyboard.c, but we should figure out
+             # !!! FIXME:  how to dump those.
+          -  if(MACOS)
+          +  if(MACOS AND NOT IOS)
+               set(SDL_FRAMEWORK_COCOA 1)
+               set(SDL_FRAMEWORK_CARBON 1)
+             endif()
+          @@ -2140,8 +2140,9 @@
+             if(SDL_JOYSTICK)
+               file(GLOB MFI_JOYSTICK_SOURCES ${SDL2_SOURCE_DIR}/src/joystick/iphoneos/*.m)
+               if(IOS OR TVOS OR VISIONOS OR WATCHOS)
+          -      file(GLOB JOYSTICK_SOURCES ${SDL2_SOURCE_DIR}/src/joystick/steam/*.c)
+          -      set(SDL_JOYSTICK_MFI 1)
+          +      file(GLOB JOYSTICK_SOURCES ${SDL2_SOURCE_DIR}/src/joystick/steam/*.c ${SDL2_SOURCE_DIR}/src/joystick/dummy/*.c)
+          +      set(SDL_JOYSTICK_DUMMY 1)
+          +      set(MFI_JOYSTICK_SOURCES "")
+                 if(IOS OR VISIONOS OR WATCHOS)
+                   set(SDL_FRAMEWORK_COREMOTION 1)
+                 endif()
+          @@ -2350,7 +2351,7 @@
+             endif()
+             if(SDL_FRAMEWORK_COREMOTION)
+               list(APPEND PKGCONFIG_LDFLAGS "-Wl,-framework,CoreMotion")
+          -    list(APPEND CMAKE_LIBS "$<LINK_LIBRARY:FRAMEWORK,Coremotion>")
+          +    list(APPEND CMAKE_LIBS "$<LINK_LIBRARY:FRAMEWORK,CoreMotion>")
+             endif()
+             if(SDL_FRAMEWORK_FOUNDATION)
+               list(APPEND PKGCONFIG_LDFLAGS "-Wl,-framework,Foundation")
+          diff -ruN a/src/audio/coreaudio/SDL_coreaudio.m b/src/audio/coreaudio/SDL_coreaudio.m
+          --- a/src/audio/coreaudio/SDL_coreaudio.m	2026-11-10 05:41:22.501202592 +0000
+          +++ b/src/audio/coreaudio/SDL_coreaudio.m	2026-11-10 10:46:57.243164976 +0000
+          @@ -418,22 +418,22 @@
+                       options |= 0x4; /* AVAudioSessionCategoryOptionAllowBluetooth; */
+                   }
+                   if (category == AVAudioSessionCategoryPlayAndRecord) {
+          -            options |= AVAudioSessionCategoryOptionAllowBluetoothA2DP |
+          -                       AVAudioSessionCategoryOptionAllowAirPlay;
+          +            options |= 0x20 /* AllowBluetoothA2DP, iOS 10 */ |
+          +                       0x40 /* AllowAirPlay, iOS 10 */;
+                   }
+                   if (category == AVAudioSessionCategoryPlayback ||
+                       category == AVAudioSessionCategoryPlayAndRecord) {
+                       options |= AVAudioSessionCategoryOptionDuckOthers;
+                   }
+
+          -        if ([session respondsToSelector:@selector(setCategory:mode:options:error:)]) {
+          +        if ([session respondsToSelector:@selector(setCategory:withOptions:error:)]) {
+                       if (![session.category isEqualToString:category] || session.categoryOptions != options) {
+                           /* Stop the current session so we don't interrupt other application audio */
+                           pause_audio_devices();
+                           [session setActive:NO error:nil];
+                           session_active = NO;
+
+          -                if (![session setCategory:category mode:mode options:options error:&err]) {
+          +                if (![session setCategory:category withOptions:options error:&err] /* mode variant is iOS 10+ */) {
+                               NSString *desc = err.description;
+                               SDL_SetError("Could not set Audio Session category: %s", desc.UTF8String);
+                               return NO;
+          diff -ruN a/src/joystick/SDL_joystick.c b/src/joystick/SDL_joystick.c
+          --- a/src/joystick/SDL_joystick.c	2026-11-10 05:41:22.274892760 +0000
+          +++ b/src/joystick/SDL_joystick.c	2026-11-10 05:41:22.338892764 +0000
+          @@ -73,9 +73,6 @@
+           #ifdef SDL_JOYSTICK_IOKIT
+               &SDL_DARWIN_JoystickDriver,
+           #endif
+          -#if (defined(__MACOSX__) || defined(__IPHONEOS__) || defined(__TVOS__)) && !defined(SDL_JOYSTICK_DISABLED)
+          -    &SDL_IOS_JoystickDriver,
+          -#endif
+           #ifdef SDL_JOYSTICK_ANDROID
+               &SDL_ANDROID_JoystickDriver,
+           #endif
+          @@ -3594,3 +3591,6 @@
+           }
+
+           /* vi: set ts=4 sw=4 expandtab: */
+          +
+          +/* iOS build without the MFi driver: satisfy SDL_uikitview.m */
+          +int SDL_AppleTVRemoteOpenedAsJoystick = 0;
+          diff -ruN a/src/misc/ios/SDL_sysurl.m b/src/misc/ios/SDL_sysurl.m
+          --- a/src/misc/ios/SDL_sysurl.m	2026-11-10 05:41:21.898892738 +0000
+          +++ b/src/misc/ios/SDL_sysurl.m	2026-11-10 05:41:22.122892751 +0000
+          @@ -32,7 +32,7 @@
+                       return SDL_SetError("No handler registered for this type of URL");
+                   }
+                   if (@available(iOS 10.0, tvOS 10.0, *)) {
+          -            [[UIApplication sharedApplication] openURL:nsurl options:@{} completionHandler:^(BOOL success) {}];
+          +            [[UIApplication sharedApplication] openURL:nsurl];
+                   } else {
+                       #ifndef SDL_PLATFORM_VISIONOS   /* Fallback is never available in any version of VisionOS (but correct API always is). */
+                       [[UIApplication sharedApplication] openURL:nsurl];
+          diff -ruN a/src/video/uikit/SDL_uikitappdelegate.m b/src/video/uikit/SDL_uikitappdelegate.m
+          --- a/src/video/uikit/SDL_uikitappdelegate.m	2026-11-10 05:41:22.144030880 +0000
+          +++ b/src/video/uikit/SDL_uikitappdelegate.m	2026-11-10 05:41:22.146343310 +0000
+          @@ -34,7 +34,6 @@
+           #include "../../events/SDL_events_c.h"
+
+           #if !TARGET_OS_TV
+          -#include <AvailabilityVersions.h>
+
+           # ifndef __IPHONE_13_0
+           # define __IPHONE_13_0 130000
+          diff -ruN a/src/video/uikit/SDL_uikitmodes.m b/src/video/uikit/SDL_uikitmodes.m
+          --- a/src/video/uikit/SDL_uikitmodes.m	2026-11-10 05:41:22.163866508 +0000
+          +++ b/src/video/uikit/SDL_uikitmodes.m	2026-11-10 05:41:22.165778314 +0000
+          @@ -153,7 +153,7 @@
+                        * Estimate the DPI based on the screen scale multiplied by the base DPI for the device
+                        * type (e.g. based on iPhone 1 and iPad 1)
+                        */
+          -            float scale = (float)screen.nativeScale;
+          +            float scale = (float)([screen respondsToSelector:@selector(nativeScale)] ? screen.nativeScale : screen.scale); /* iOS 7: nativeScale is iOS 8+ */
+                       float defaultDPI;
+                       if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+                           defaultDPI = 132.0f;
+          diff -ruN a/src/video/uikit/SDL_uikitviewcontroller.m b/src/video/uikit/SDL_uikitviewcontroller.m
+          --- a/src/video/uikit/SDL_uikitviewcontroller.m	2026-11-10 05:41:22.150892753 +0000
+          +++ b/src/video/uikit/SDL_uikitviewcontroller.m	2026-11-10 05:41:22.155932339 +0000
+          @@ -56,8 +56,8 @@
+           #pragma clang diagnostic push
+           #pragma clang diagnostic ignored "-Wunguarded-availability-new"
+                   if ([viewcontroller respondsToSelector:@selector(setNeedsUpdateOfHomeIndicatorAutoHidden)]) {
+          -            [viewcontroller setNeedsUpdateOfHomeIndicatorAutoHidden];
+          -            [viewcontroller setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+          +            [viewcontroller performSelector:@selector(setNeedsUpdateOfHomeIndicatorAutoHidden)];
+          +            [viewcontroller performSelector:@selector(setNeedsUpdateOfScreenEdgesDeferringSystemGestures)];
+                   }
+           #pragma clang diagnostic pop
+               }
+          @@ -123,6 +123,7 @@
+                    * To enable this on phones, you should add the following line to Info.plist:
+                    * <key>CADisableMinimumFrameDurationOnPhone</key> <true/>
+                    */
+          +#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 150000
+                   if (@available(iOS 15.0, tvOS 15.0, *)) {
+                       SDL_DisplayMode mode;
+                       if (SDL_GetDesktopDisplayMode(0, &mode) == 0 && mode.refresh_rate > 60.0f) {
+          @@ -132,6 +133,7 @@
+                           [displayLink addToRunLoop:NSRunLoop.currentRunLoop forMode:NSDefaultRunLoopMode];
+                       }
+                   }
+          +#endif
+               }
+               return self;
+           }
+          diff -ruN a/src/video/uikit/SDL_uikitwindow.m b/src/video/uikit/SDL_uikitwindow.m
+          --- a/src/video/uikit/SDL_uikitwindow.m	2026-11-10 05:41:22.130892752 +0000
+          +++ b/src/video/uikit/SDL_uikitwindow.m	2026-11-10 05:41:22.136189322 +0000
+          @@ -367,7 +367,7 @@
+               CGFloat scale = 1.0;
+
+               if (window->flags & SDL_WINDOW_ALLOW_HIGHDPI) {
+          -        scale = windata.uiwindow.screen.nativeScale;
+          +        scale = [windata.uiwindow.screen respondsToSelector:@selector(nativeScale)] ? windata.uiwindow.screen.nativeScale : windata.uiwindow.screen.scale; /* iOS 7 */
+               }
+
+               /* Integer truncation of fractional values matches SDL_uikitmetalview and
+          EOF_FILE_3
+          cat > ios-legacy/host/ios_compat.h <<'EOF_FILE_4'
+          /* ios_compat.h - force-included (-include) into every C file of the iOS 7 build: pcrecomp's win32hle and the
+           * Linux host were written for glibc/macOS 10.12+; the iPhoneOS 9.3 SDK and an iOS 7 runtime lack a few things. */
+          #ifndef TS_IOS_COMPAT_H
+          #define TS_IOS_COMPAT_H
+          #ifdef __APPLE__
+          #include <stdint.h>
+          #include <string.h>
+          #include <time.h>
+          #include <sys/time.h>
+          #include <sys/types.h>
+          #include <sys/mman.h>
+          #include <mach/mach_time.h>
+
+          /* clock_gettime appeared in iOS 10; iOS 7 has no such symbol, so never reference it. */
+          #ifndef CLOCK_REALTIME
+          #define CLOCK_REALTIME  0
+          #define CLOCK_MONOTONIC 6
+          static inline int clock_gettime(int clk, struct timespec *ts) {
+              if (clk == CLOCK_REALTIME) {
+                  struct timeval tv; gettimeofday(&tv, 0);
+                  ts->tv_sec = tv.tv_sec; ts->tv_nsec = (long)tv.tv_usec * 1000;
+                  return 0;
+              }
+              static mach_timebase_info_data_t tb;
+              if (!tb.denom) mach_timebase_info(&tb);
+              uint64_t t = mach_absolute_time();
+              uint64_t ns = (uint64_t)((double)t * tb.numer / tb.denom);
+              ts->tv_sec = (time_t)(ns / 1000000000ull); ts->tv_nsec = (long)(ns % 1000000000ull);
+              return 0;
+          }
+          #endif
+
+          /* guest_mem.c: a fixed reservation is a hint that is checked afterwards (Darwin has no MAP_FIXED_NOREPLACE;
+           * MAP_FIXED would silently clobber the dyld/UIKit mappings). */
+          #ifndef MAP_ANONYMOUS
+          #define MAP_ANONYMOUS MAP_ANON
+          #endif
+          #undef  MAP_FIXED_NOREPLACE
+          #define MAP_FIXED_NOREPLACE 0
+
+          /* Linux's MADV_DONTNEED zeroes anonymous pages; Darwin's does not. Only guest_mem.c's hle_vm_zero uses it. */
+          static inline int ts_madvise(void *a, size_t n, int adv) { if (adv == MADV_DONTNEED) memset(a, 0, n); return 0; }
+          #define madvise(a, n, adv) ts_madvise((a), (n), (adv))
+          #endif /* __APPLE__ */
+          #endif
+          EOF_FILE_4
+          cat > ios-legacy/host/ios_entry.m <<'EOF_FILE_5'
+          /* ios_entry.m - SDL_main of the iOS 7 build: finds the game in Documents/TiberianSun, points the host at its
+           * writable files, switches to a big stack and runs src/linux/main.c's main (compiled as ts_main). */
+          #import <Foundation/Foundation.h>
+          #import <UIKit/UIKit.h>
+          #include <SDL.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/mman.h>
+          #include <sys/stat.h>
+          #include <unistd.h>
+
+          extern int ts_main(int argc, char **argv);   /* src/linux/main.c, main renamed */
+
+          /* The guest image wants 0x00400000..0x00B7A000. Reserve it before UIKit and SDL start allocating (a hint, never
+           * MAP_FIXED), and hand it back just before the host maps Game.exe there. */
+          #define GUEST_LO  0x00400000u
+          #define GUEST_LEN 0x00800000u
+          static void *g_guest_hold;
+          __attribute__((constructor)) static void hold_guest_range(void) {
+              void *p = mmap((void *)(uintptr_t)GUEST_LO, GUEST_LEN, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+              if (p == MAP_FAILED) return;
+              if ((uintptr_t)p != GUEST_LO) { munmap(p, GUEST_LEN); return; }   /* busy: the host will say so */
+              g_guest_hold = p;
+          }
+
+          /* The lifted game recurses on the host stack (it is 16 MB in the Windows build); an iOS main thread has 1 MB.
+           * UIKit/SDL video must stay on the main thread, so the stack is switched instead of starting a thread. */
+          static int run_on_stack(void *top, int (*fn)(int, char **), int argc, char **argv) {
+              register int r0 __asm__("r0") = argc;
+              register char **r1 __asm__("r1") = argv;
+              register void *r2 __asm__("r2") = (void *)fn;
+              register void *r3 __asm__("r3") = top;
+              __asm__ volatile(
+                  "mov r4, sp\n\t"
+                  "mov sp, r3\n\t"
+                  "blx r2\n\t"
+                  "mov sp, r4\n\t"
+                  : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3)
+                  :
+                  : "r4", "r12", "lr", "memory", "cc");
+              return r0;
+          }
+
+          /* Two-finger tap = right click (cancel / deselect). SDL turns the first finger into the left mouse button. */
+          static int SDLCALL two_finger_watch(void *ud, SDL_Event *e) {
+              (void)ud;
+              if (e->type == SDL_FINGERDOWN && SDL_GetNumTouchFingers(e->tfinger.touchId) >= 2) {
+                  int x = 0, y = 0;
+                  SDL_GetMouseState(&x, &y);
+                  SDL_Event m;
+                  memset(&m, 0, sizeof m);
+                  m.type = SDL_MOUSEBUTTONDOWN; m.button.button = SDL_BUTTON_RIGHT; m.button.state = SDL_PRESSED;
+                  m.button.clicks = 1; m.button.x = x; m.button.y = y; m.button.which = SDL_TOUCH_MOUSEID;
+                  SDL_PushEvent(&m);
+                  m.type = SDL_MOUSEBUTTONUP; m.button.state = SDL_RELEASED;
+                  SDL_PushEvent(&m);
+              }
+              return 1;
+          }
+
+          int main(int argc, char *argv[]) {   /* SDL_main (SDL_main.h) */
+              (void)argc; (void)argv;
+              static char gamedir[1024], arg0[] = "ts", arg1[] = "--run", arg2[] = "--game", arg3[] = "--fullscreen";
+              @autoreleasepool {
+                  NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0];
+                  NSString *game = [docs stringByAppendingPathComponent:@"TiberianSun"];
+                  [[NSFileManager defaultManager] createDirectoryAtPath:game withIntermediateDirectories:YES attributes:nil error:nil];
+                  freopen([[docs stringByAppendingPathComponent:@"ts_ios.log"] fileSystemRepresentation], "w", stdout);
+                  dup2(fileno(stdout), fileno(stderr));
+                  setvbuf(stdout, NULL, _IOLBF, 0);
+                  setenv("TS_INI", [[docs stringByAppendingPathComponent:@"ts.ini"] fileSystemRepresentation], 1);
+                  NSString *fonts = [[[NSBundle mainBundle] bundlePath] stringByAppendingString:@"/fonts/"];
+                  setenv("TS_FONT_DIR", [fonts fileSystemRepresentation], 1);
+                  strlcpy(gamedir, [game fileSystemRepresentation], sizeof gamedir);
+                  printf("Tiberian Sun iOS 7 armv7 host; game folder %s\n", gamedir);
+
+                  char exe[1100];
+                  snprintf(exe, sizeof exe, "%s/Game.exe", gamedir);
+                  if (access(exe, R_OK) != 0) {
+                      printf("no Game.exe in %s\n", gamedir);
+                      SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Tiberian Sun",
+                          "Copy the Tiberian Sun folder (Game.exe, the .mix files, Language.dll...) into this app's "
+                          "Documents/TiberianSun folder (iTunes file sharing, or SSH), then start again.", NULL);
+                      return 1;
+                  }
+              }
+              SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+              SDL_SetHint(SDL_HINT_IDLE_TIMER_DISABLED, "1");
+              SDL_AddEventWatch(two_finger_watch, NULL);
+
+              printf("guest range 0x%08X..0x%08X %s\n", GUEST_LO, GUEST_LO + GUEST_LEN, g_guest_hold ? "held" : "NOT held (the image map will probably fail)");
+              if (g_guest_hold) { munmap(g_guest_hold, GUEST_LEN); g_guest_hold = NULL; }
+              char *av[] = { arg0, arg1, arg2, gamedir, arg3, NULL };
+              const size_t kStack = 48u << 20;
+              void *stk = mmap(NULL, kStack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+              if (stk == MAP_FAILED) { printf("no memory for a %zu MB stack\n", kStack >> 20); return ts_main(5, av); }
+              int rc = run_on_stack((char *)stk + kStack - 64, ts_main, 5, av);
+              printf("ts_main returned %d\n", rc);
+              return rc;
+          }
+          EOF_FILE_5
+          cat > ios-legacy/host/ios_availability_stub.m <<'EOF_FILE_6'
+          /*
+           * ___isPlatformVersionAtLeast is a compiler-rt builtin clang emits for
+           * @available(...)/API_AVAILABLE checks. This toolchain's prebuilt
+           * libSDL2.a was compiled against a clang that assumes it's always
+           * present at link time (normally supplied by Apple's compiler-rt on a
+           * real Xcode toolchain), but this bare Linux->iOS cross-toolchain
+           * doesn't ship a compiler-rt archive at all - so the symbol is simply
+           * never linked in.
+           *
+           * Both call sites that need it (SDL_HideHomeIndicatorHintChanged and
+           * UIKit_ShowMessageBoxAlertController, both in SDL2's UIKit backend)
+           * only use it to guard iOS 11+/13+ API calls. Since this whole build
+           * targets iPhoneOS 9.3, any real OS this binary ever runs on that is
+           * newer than 9.3 should still report "yes, at least" for those
+           * checks correctly - so a full platform/version parser isn't needed,
+           * just something that answers consistently with the real runtime
+           * version already available via -[UIDevice systemVersion].
+           *
+           * Clang's ABI for this builtin (see clang/lib/CodeGen/CGObjC.cpp,
+           * EmitAvailabilityCheck): int32_t platform, then three components
+           * (major, minor, subminor) of the version being checked against.
+           * Returning 1 when the running OS's version >= the requested version
+           * matches real semantics; the SDL call sites already gate their own
+           * logic on this, so this stub just needs to answer correctly rather
+           * than unconditionally return true.
+           */
+          #import <UIKit/UIKit.h>
+
+          int32_t __isPlatformVersionAtLeast(int32_t platform, int32_t major, int32_t minor, int32_t subminor) {
+              (void)platform; /* single-platform (iOS) build; ignore platform id */
+
+              NSString *sysVersion = [[UIDevice currentDevice] systemVersion];
+              NSArray<NSString *> *parts = [sysVersion componentsSeparatedByString:@"."];
+
+              int32_t runningMajor = parts.count > 0 ? [parts[0] intValue] : 0;
+              int32_t runningMinor = parts.count > 1 ? [parts[1] intValue] : 0;
+              int32_t runningSubminor = parts.count > 2 ? [parts[2] intValue] : 0;
+
+              if (runningMajor != major) return runningMajor > major;
+              if (runningMinor != minor) return runningMinor > minor;
+              return runningSubminor >= subminor;
+          }
+          EOF_FILE_6
+          cat > ios-legacy/resources/Info.plist <<'EOF_FILE_7'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>CFBundleDevelopmentRegion</key><string>en</string>
+          	<key>CFBundleExecutable</key><string>TiberianSun</string>
+          	<key>CFBundleIdentifier</key><string>com.cncport.tiberiansun.armv7</string>
+          	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+          	<key>CFBundleName</key><string>Tiberian Sun</string>
+          	<key>CFBundleDisplayName</key><string>Tiberian Sun</string>
+          	<key>CFBundlePackageType</key><string>APPL</string>
+          	<key>CFBundleShortVersionString</key><string>0.1.0</string>
+          	<key>CFBundleVersion</key><string>1</string>
+          	<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+          	<key>MinimumOSVersion</key><string>7.0</string>
+          	<key>LSRequiresIPhoneOS</key><true/>
+          	<key>UIRequiredDeviceCapabilities</key><array><string>armv7</string><string>opengles-2</string></array>
+          	<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+          	<key>CFBundleIconFiles</key><array><string>Icon-60@2x.png</string><string>Icon-76.png</string><string>Icon-76@2x.png</string></array>
+          	<key>UIPrerenderedIcon</key><true/>
+          	<key>UISupportedInterfaceOrientations</key>
+          	<array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
+          	<key>UISupportedInterfaceOrientations~ipad</key>
+          	<array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
+          	<key>UIStatusBarHidden</key><true/>
+          	<key>UIViewControllerBasedStatusBarAppearance</key><false/>
+          	<key>UIRequiresFullScreen</key><true/>
+          	<key>UIFileSharingEnabled</key><true/>
+          </dict>
+          </plist>
+          EOF_FILE_7
+          cat > ios-legacy/resources/entitlements.plist <<'EOF_FILE_8'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>get-task-allow</key>
+          	<true/>
+          </dict>
+          </plist>
+          EOF_FILE_8
+          cat > ios-legacy/scripts/fetch_deps.sh <<'EOF_FILE_9'
+          #!/usr/bin/env bash
+          # SDL 2.32.10 (+ the iOS 7 / SDK 9.3 patch) and SDL2_ttf 2.22.0 (with its vendored FreeType) into ios-legacy/third_party.
+          set -euo pipefail
+          R="$(cd "$(dirname "$0")/.." && pwd)"
+          SDLV=2.32.10; TTFV=2.22.0
+          mkdir -p "$R/third_party"; cd "$R/third_party"
+          rm -rf SDL SDL_ttf "SDL2-$SDLV" "SDL2_ttf-$TTFV"
+          curl -fL --retry 3 "https://github.com/libsdl-org/SDL/releases/download/release-$SDLV/SDL2-$SDLV.tar.gz" -o sdl.tgz
+          curl -fL --retry 3 "https://github.com/libsdl-org/SDL_ttf/releases/download/release-$TTFV/SDL2_ttf-$TTFV.tar.gz" -o ttf.tgz
+          tar -xzf sdl.tgz && mv "SDL2-$SDLV" SDL
+          tar -xzf ttf.tgz && mv "SDL2_ttf-$TTFV" SDL_ttf
+          patch -d SDL -p1 < "$R/patches/sdl2-ios7.patch"
+          [ -f SDL_ttf/external/freetype/CMakeLists.txt ] || { echo "SDL_ttf tarball has no vendored FreeType"; exit 1; }
+          echo "deps ready"
+          EOF_FILE_9
+          cat > ios-legacy/scripts/package_ios.sh <<'EOF_FILE_10'
+          #!/usr/bin/env bash
+          # package_ios.sh <build-dir> <out-dir> -> <out>/TiberianSun.ipa (ldid fake-signed). No game data inside:
+          # copy the Tiberian Sun folder (with Game.exe) to Documents/TiberianSun on the device.
+          set -euo pipefail
+          B="${1:?build dir}"; OUT="${2:?out dir}"
+          R="$(cd "$(dirname "$0")/.." && pwd)"
+          BIN="$B/TiberianSun"; [ -f "$BIN" ] || { echo "no $BIN"; exit 1; }
+          rm -rf "$OUT/Payload"; APP="$OUT/Payload/TiberianSun.app"; mkdir -p "$APP/fonts"
+          cp "$BIN" "$APP/TiberianSun"
+          cp "$R/resources/Info.plist" "$APP/"
+          find "$R/resources" -maxdepth 1 -name '*.png' -exec cp {} "$APP/" \;
+          for f in LiberationSans-Regular LiberationSans-Bold LiberationSans-Italic LiberationSans-BoldItalic \
+                   LiberationSerif-Regular LiberationSerif-Bold LiberationMono-Regular LiberationMono-Bold; do
+            p="$(ls /usr/share/fonts/truetype/liberation*/$f.ttf 2>/dev/null | head -n1 || true)"
+            [ -n "$p" ] && cp "$p" "$APP/fonts/"
+          done
+          ls "$APP/fonts" | grep -q LiberationSans-Regular || { echo "Liberation fonts missing (apt fonts-liberation)"; exit 1; }
+          LDID="${LDID:-$(command -v ldid || ls ${THEOS:-/nonexistent}/toolchain/linux/iphone/bin/ldid 2>/dev/null || true)}"
+          if [ -n "$LDID" ]; then "$LDID" -S"$R/resources/entitlements.plist" "$APP/TiberianSun"; else echo "warning: ldid not found, binary unsigned"; fi
+          (cd "$OUT" && rm -f TiberianSun.ipa && zip -qr TiberianSun.ipa Payload)
+          echo "built $OUT/TiberianSun.ipa"
+          EOF_FILE_10
+          cat > ios-legacy/scripts/gen_resources.py <<'EOF_FILE_11'
+          #!/usr/bin/env python3
+          """Generate placeholder icons and black launch images (pure stdlib). Run once; PNGs are committed."""
+          import struct, zlib, sys, os
+          def png(path, w, h, px):
+              raw = b"".join(b"\x00" + b"".join(bytes(px(x, y)) for x in range(w)) for y in range(h))
+              def ch(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+              open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + ch(b"IDAT", zlib.compress(raw, 9)) + ch(b"IEND", b""))
+          def icon(s):
+              def px(x, y):
+                  b = max(1, s // 16)
+                  if x < b or y < b or x >= s - b or y >= s - b: return (200, 160, 40)
+                  if s * 3 // 8 < y < s * 5 // 8 and s // 6 < x < s * 5 // 6: return (200, 160, 40)   # gold bar
+                  return (30 + 60 * y // s, 12, 12)
+              return px
+          out = sys.argv[1]
+          for n, s in (("Icon-60@2x.png", 120), ("Icon-76.png", 76), ("Icon-76@2x.png", 152)):
+              png(os.path.join(out, n), s, s, icon(s))
+          black = lambda x, y: (0, 0, 0)
+          for n, w, h in (("Default@2x.png", 640, 960), ("Default-568h@2x.png", 640, 1136),
+                          ("Default-Landscape~ipad.png", 1024, 748), ("Default-Landscape@2x~ipad.png", 2048, 1496)):
+              png(os.path.join(out, n), w, h, black)
+          EOF_FILE_11
+          cat > ios-legacy/scripts/patch_sources.py <<'EOF_FILE_12'
+          #!/usr/bin/env python3
+          """patch_sources.py <ts-repo-root> <pcrecomp-root>: the source edits the iOS 7 / armv7 build needs.
+          Every replacement must match exactly once, so a changed upstream fails the build here and not at link time."""
+          import sys, os
+
+          def edit(path, pairs):
+              t = open(path, encoding="utf-8").read()
+              for old, new in pairs:
+                  n = t.count(old)
+                  if n != 1:
+                      sys.exit(f"patch_sources: {path}: expected 1 match, found {n} for:\n{old}")
+                  t = t.replace(old, new)
+              open(path, "w", encoding="utf-8").write(t)
+              print("patched", path)
+
+          ts, kit = sys.argv[1], sys.argv[2]
+
+          # --- pcrecomp: x86 guests do unaligned 8-byte and float accesses; on ARMv7 LDRD/LDM/VLDR fault on them (LDR/STR do not).
+          edit(os.path.join(kit, "runtime/recomp32/recomp_types.h"), [
+          ("""#define MEM64(addr)  (*(volatile uint64_t *)ADDR(addr))
+          #define MEMF(addr)   (*(volatile float    *)ADDR(addr))
+          #define MEMD(addr)   (*(volatile double   *)ADDR(addr))
+          """,
+          """#if defined(__arm__)
+          typedef uint64_t __attribute__((aligned(1))) recomp_u64_a1;
+          typedef float    __attribute__((aligned(1))) recomp_f32_a1;
+          typedef double   __attribute__((aligned(1))) recomp_f64_a1;
+          typedef uint32_t __attribute__((aligned(1))) recomp_u32_a1;
+          typedef uint16_t __attribute__((aligned(1))) recomp_u16_a1;
+          #define MEM64(addr)  (*(volatile recomp_u64_a1 *)ADDR(addr))
+          #define MEMF(addr)   (*(volatile recomp_f32_a1 *)ADDR(addr))
+          #define MEMD(addr)   (*(volatile recomp_f64_a1 *)ADDR(addr))
+          #else
+          #define MEM64(addr)  (*(volatile uint64_t *)ADDR(addr))
+          #define MEMF(addr)   (*(volatile float    *)ADDR(addr))
+          #define MEMD(addr)   (*(volatile double   *)ADDR(addr))
+          #endif
+          """),
+          ("    uint32_t* p = (uint32_t*)dst;\n", "#if defined(__arm__)\n    recomp_u32_a1* p = (recomp_u32_a1*)dst;\n#else\n    uint32_t* p = (uint32_t*)dst;\n#endif\n"),
+          ("    uint16_t* p = (uint16_t*)dst;\n", "#if defined(__arm__)\n    recomp_u16_a1* p = (recomp_u16_a1*)dst;\n#else\n    uint16_t* p = (uint16_t*)dst;\n#endif\n"),
+          ])
+
+          # --- win32hle gdidc.c: no popen (fc-match) on iOS; the app bundle's fonts/ first (TS_FONT_DIR, ends in '/')
+          edit(os.path.join(kit, "runtime/win32hle/gdidc.c"), [
+          ("    FILE *p = popen(cmd, \"r\");\n", "    FILE *p = NULL; (void)cmd;   /* iOS: no popen */\n"),
+          ("        pclose(p);\n", ""),
+          ("    static const char *const dirs[] = { \"/usr/share/fonts/truetype/liberation/\",",
+           "    const char *dirs[] = { getenv(\"TS_FONT_DIR\") ? getenv(\"TS_FONT_DIR\") : \"/nonexistent/\", \"/usr/share/fonts/truetype/liberation/\","),
+          ])
+
+          # --- the host (src/linux)
+          edit(os.path.join(ts, "src/linux/main.c"), [
+          ("g_ffmpeg = popen(cmd, \"w\");", "g_ffmpeg = NULL; (void)cmd;   /* iOS: no popen, no recorder */"),
+          ("static void ini_path(void) {\n",
+           "static void ini_path(void) {\n    const char *env = getenv(\"TS_INI\");   /* iOS: the bundle is read-only; the app sets a path in Documents */\n"
+           "    if (env && *env) { snprintf(g_ini, sizeof g_ini, \"%s\", env); return; }\n"),
+          ])
+          edit(os.path.join(ts, "src/linux/mods.c"), [
+          ("    execv(\"/proc/self/exe\", argv);\n", "    (void)argv;   /* iOS: an app cannot exec itself; the mod applies at the next launch */\n"),
+          ("    ssize_t len = readlink(\"/proc/self/exe\", exe, sizeof exe - 1);\n", "    ssize_t len = -1; (void)exe;   /* iOS: no /proc/self/exe; mods live in Documents/TiberianSun */\n"),
+          ])
+          EOF_FILE_12
+          chmod +x ios-legacy/scripts/*.sh
+          python3 -I ios-legacy/scripts/gen_resources.py ios-legacy/resources
+          ls -R ios-legacy | head -60
+
+      - name: Get Game.exe
+        env:
+          GAME_EXE_URL: ${{ inputs.game_exe_url || secrets.GAME_EXE_URL }}
+        run: |
+          set -euo pipefail
+          mkdir -p game
+          if [ ! -f game/Game.exe ]; then
+            [ -n "${GAME_EXE_URL:-}" ] || { echo "::error::No Game.exe. Commit game/Game.exe to a private repo, or set the game_exe_url input / GAME_EXE_URL secret."; exit 1; }
+            curl -fL --retry 3 -o "$RUNNER_TEMP/game_dl" "$GAME_EXE_URL"
+            if unzip -tq "$RUNNER_TEMP/game_dl" >/dev/null 2>&1; then
+              unzip -o -j "$RUNNER_TEMP/game_dl" '*Game.exe' '*game.exe' -d game >/dev/null 2>&1 || true
+              [ -f game/Game.exe ] || { f="$(unzip -Z1 "$RUNNER_TEMP/game_dl" | grep -i '/\?game\.exe$' | head -n1)"; unzip -o -j "$RUNNER_TEMP/game_dl" "$f" -d game >/dev/null; mv "game/$(basename "$f")" game/Game.exe; }
+            else
+              mv "$RUNNER_TEMP/game_dl" game/Game.exe
+            fi
+          fi
+          python3 -I - <<'EOF_PY'
+          import struct, sys
+          d = open("game/Game.exe", "rb").read(4096)
+          nt = struct.unpack_from("<I", d, 0x3C)[0]
+          stamp = struct.unpack_from("<I", d, nt + 8)[0]
+          print("Game.exe PE timestamp 0x%08X" % stamp)
+          if d[:2] != b"MZ" or stamp != 0x393C1B12:
+              sys.exit("::error::game/Game.exe is not the Steam release this host was lifted from (want PE timestamp 0x393C1B12)")
+          EOF_PY
+
+      - name: pcrecomp
+        id: kit
+        env:
+          PCRECOMP_REF: ${{ inputs.pcrecomp_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          git clone https://github.com/sp00nznet/pcrecomp.git "$RUNNER_TEMP/pcrecomp"
+          git -C "$RUNNER_TEMP/pcrecomp" checkout "$PCRECOMP_REF"
+          K="$RUNNER_TEMP/pcrecomp"
+          # what setup.sh's toolkit_ok wants of the native (win32hle) build
+          grep -q 'int{w}_t' "$K/tools/lift/lift32.py"
+          test -f "$K/runtime/win32hle/guest_mem.c"
+          grep -q hle_screen_desktop "$K/runtime/win32hle/win32hle.h"
+          echo "PCRECOMP=$K" >> "$GITHUB_ENV"
+          echo "sha=$(git -C "$K" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q pefile capstone
+      - name: Cache of the lift
+        id: lift
+        uses: actions/cache@v4
+        with:
+          path: |
+            work
+            src/recomp/gen
+          key: lift-${{ hashFiles('game/Game.exe') }}-${{ steps.kit.outputs.sha }}-${{ hashFiles('run_lift.py') }}
+      - name: Analyse Game.exe, find every function, lift to C
+        if: steps.lift.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          PY="$RUNNER_TEMP/venv/bin/python"; T="$PCRECOMP/tools"
+          mkdir -p work
+          "$PY" "$T/pe/pe_analyze.py" game/Game.exe --json work/pe_analysis.json >/dev/null
+          "$PY" "$T/cpp/rtti.py" game/Game.exe -o work/rtti.json --seeds work/rtti_seeds.json | tail -3
+          "$PY" "$T/disasm/disasm32.py" game/Game.exe -o work/functions.json --seed-functions work/rtti_seeds.json > work/disasm.log 2>&1 || { tail -50 work/disasm.log; exit 1; }
+          grep -E "Functions:|coverage" work/disasm.log || true
+          "$PY" run_lift.py --all > work/lift.log 2>&1 || { tail -50 work/lift.log; exit 1; }
+          grep "lifted" work/lift.log | tail -1
+      - name: Check the lift
+        run: |
+          test -f src/recomp/gen/recomp_dispatch.c
+          ls src/recomp/gen/*.c | wc -l
+          cat src/recomp/gen/*.c | wc -l
+          du -sh src/recomp/gen
+
+      - name: Patch pcrecomp + host sources for iOS
+        run: python3 -I ios-legacy/scripts/patch_sources.py "$GITHUB_WORKSPACE" "$PCRECOMP"
+
+      - name: Theos + toolchain + iPhoneOS 9.3 SDK
+        run: |
+          set -euo pipefail
+          export THEOS="$GITHUB_WORKSPACE/theos"
+          git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/toolchain/linux/iphone" "$THEOS/sdks"
+          curl -fsSL "https://github.com/L1ghtmann/llvm-project/releases/download/main-update_3-eabca92/iOSToolchain-x86_64.tar.xz" -o /tmp/tc.tar.xz
+          tar -xf /tmp/tc.tar.xz -C "$THEOS/toolchain"
+          curl -fsSL -o /tmp/sdk.tbz2 "https://raw.githubusercontent.com/Sn0wCooder/theos-sdks/master/iPhoneOS9.3.sdk.tbz2"
+          tar -xjf /tmp/sdk.tbz2 -C "$THEOS/sdks"
+          rm -f /tmp/tc.tar.xz /tmp/sdk.tbz2
+          SDK="$THEOS/sdks/iPhoneOS9.3.sdk"
+          for fw in "$SDK"/System/Library/Frameworks/*.framework; do
+            [ -f "$fw/module.map" ] && { mkdir -p "$fw/Modules"; mv "$fw/module.map" "$fw/Modules/module.modulemap"; }
+          done
+          find "$SDK/usr/include" -name module.map | while read -r m; do mv "$m" "$(dirname "$m")/module.modulemap"; done
+          TB="$THEOS/toolchain/linux/iphone/bin"
+          [ -e "$TB/aarch64-apple-darwin14-ranlib" ] || ln -sf "$TB/llvm-ranlib" "$TB/aarch64-apple-darwin14-ranlib" 2>/dev/null || true
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+      - name: Fetch SDL2 (iOS 7 patch) + SDL2_ttf
+        run: ios-legacy/scripts/fetch_deps.sh
+      - name: Configure
+        run: |
+          set -o pipefail
+          cmake -S "$GITHUB_WORKSPACE/ios-legacy" -B "$GITHUB_WORKSPACE/build" -G Ninja \
+            -DCMAKE_MAKE_PROGRAM="$(command -v ninja)" \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/ios-legacy/cmake/ios-armv7-toolchain.cmake" \
+            -DPCRECOMP="$PCRECOMP" -DTS_GEN_OPT="$GEN_OPT" 2>&1 | tee build-configure.log || {
+            tail -n 120 build/CMakeFiles/CMakeError.log || true; exit 1; }
+      - name: Build (the lifted C is about 4M lines, tens of minutes)
+        run: |
+          set -o pipefail
+          cmake --build build -j"$(nproc)" -- -k 0 2>&1 | tee build-make.log
+          cp build/TiberianSun.map build-link-map.log 2>/dev/null || true
+      - name: Verify Mach-O is armv7
+        run: |
+          file build/TiberianSun
+          ls -l build/TiberianSun
+          "$THEOS"/toolchain/linux/iphone/bin/*otool* -hv build/TiberianSun | head
+          "$THEOS"/toolchain/linux/iphone/bin/*otool* -l build/TiberianSun | grep -A8 "segname __TEXT" | head -12
+      - name: Package IPA (no game data inside)
+        run: ios-legacy/scripts/package_ios.sh build build/out
+      - uses: actions/upload-artifact@v4
+        with: { name: TiberianSun-armv7-iOS7-ipa, path: build/out/TiberianSun.ipa, if-no-files-found: error }
+      - name: Package .deb (jailbreak)
+        run: |
+          set -euo pipefail
+          D=build/out/deb; rm -rf "$D"; mkdir -p "$D/DEBIAN" "$D/Applications"
+          cp -a build/out/Payload/TiberianSun.app "$D/Applications/"
+          chmod 755 "$D/Applications/TiberianSun.app/TiberianSun"
+          printf 'Package: com.cncport.tiberiansun.armv7\nName: Tiberian Sun (armv7)\nVersion: 0.1.0\nArchitecture: iphoneos-arm\nDescription: C&C Tiberian Sun static recompilation for iOS 7+ armv7 (bring your own game files)\nMaintainer: cnc-port\nSection: Games\nDepends: firmware (>= 7.0)\n' > "$D/DEBIAN/control"
+          printf '#!/bin/sh\n(uicache -p /Applications/TiberianSun.app || uicache) >/dev/null 2>&1 || true\nexit 0\n' > "$D/DEBIAN/postinst"
+          chmod 755 "$D/DEBIAN/postinst"
+          dpkg-deb --root-owner-group -Zgzip -b "$D" build/out/TiberianSun_0.1.0_iphoneos-arm.deb
+      - uses: actions/upload-artifact@v4
+        with: { name: TiberianSun-armv7-iOS7-deb, path: build/out/TiberianSun_0.1.0_iphoneos-arm.deb, if-no-files-found: error }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: |
+            build-*.log
+            work/*.log
+          if-no-files-found: ignore
